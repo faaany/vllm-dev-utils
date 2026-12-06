@@ -101,10 +101,16 @@ fi
 # The client holds one socket per in-flight request. With the usual soft limit of
 # 1024 open files, CONC x DP = 1024 made half the requests fail with EMFILE
 # (CRI, 2026-12-06), which halved the steps and moved the rearrangement.
-ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
+# Raised for the client only (send_requests), to 65535 like vLLM's own set_ulimit:
+# the server keeps the shell's limit, so a huge hard limit never reaches it.
 NEED_FILES=$((CONC * DP + 512))
-if [[ "$(ulimit -n)" != unlimited ]] && (( $(ulimit -n) < NEED_FILES )); then
-  echo "open-file limit $(ulimit -n) < $NEED_FILES needed for concurrency $((CONC * DP)); raise it (ulimit -Hn)"; exit 1
+CLIENT_NOFILE=$(( NEED_FILES > 65535 ? NEED_FILES : 65535 ))
+HARD_NOFILE=$(ulimit -Hn)
+if [[ "$HARD_NOFILE" != unlimited ]]; then
+  if (( HARD_NOFILE < NEED_FILES )); then
+    echo "hard open-file limit $HARD_NOFILE < $NEED_FILES needed for concurrency $((CONC * DP))"; exit 1
+  fi
+  (( CLIENT_NOFILE <= HARD_NOFILE )) || CLIENT_NOFILE=$HARD_NOFILE
 fi
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -186,12 +192,13 @@ start_server() {
 # --ready-check-timeout-sec 0 skips bench's initial single-request test run: with
 # --ignore-eos it alone runs OUTPUT_LEN steps, which count toward the EPLB interval.
 send_requests() {
-  timeout "$BENCH_TIMEOUT" vllm bench serve --model "$MODEL" --host 0.0.0.0 --port "$PORT" --ready-check-timeout-sec 0 \
-    --dataset-name custom --dataset-path "$DATASET" --skip-chat-template \
-    --custom-output-len $OUTPUT_LEN --ignore-eos \
-    --num-prompts "$3" --request-rate inf --max-concurrency $((CONC * DP)) \
-    --save-result --result-dir "$OUT_DIR" --result-filename "$1_$2.json" \
-    > "$OUT_DIR/client_$1_$2.log" 2>&1 || return
+  # subshell: the raised limit stays with the client and never reaches the server
+  ( ulimit -n "$CLIENT_NOFILE" && exec timeout "$BENCH_TIMEOUT" vllm bench serve --model "$MODEL" --host 0.0.0.0 --port "$PORT" --ready-check-timeout-sec 0 \
+      --dataset-name custom --dataset-path "$DATASET" --skip-chat-template \
+      --custom-output-len $OUTPUT_LEN --ignore-eos \
+      --num-prompts "$3" --request-rate inf --max-concurrency $((CONC * DP)) \
+      --save-result --result-dir "$OUT_DIR" --result-filename "$1_$2.json" \
+  ) > "$OUT_DIR/client_$1_$2.log" 2>&1 || return
   # bench exits 0 even when requests fail; fewer requests also means fewer steps.
   local failed
   failed=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("failed", 0))' \
