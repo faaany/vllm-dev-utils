@@ -98,6 +98,15 @@ if curl -s -m 2 "http://0.0.0.0:$PORT/health" > /dev/null; then
   echo "port $PORT is already serving, pick another PORT"; exit 1
 fi
 
+# The client holds one socket per in-flight request. With the usual soft limit of
+# 1024 open files, CONC x DP = 1024 made half the requests fail with EMFILE
+# (CRI, 2026-12-06), which halved the steps and moved the rearrangement.
+ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
+NEED_FILES=$((CONC * DP + 512))
+if [[ "$(ulimit -n)" != unlimited ]] && (( $(ulimit -n) < NEED_FILES )); then
+  echo "open-file limit $(ulimit -n) < $NEED_FILES needed for concurrency $((CONC * DP)); raise it (ulimit -Hn)"; exit 1
+fi
+
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 OUT_DIR=${OUT_DIR:-$SCRIPT_DIR/eplb_bench_results/${PHASE}$([[ "$SMOKE" == 1 ]] && echo _smoke)_dp${DP}_gpu${CARDS//,/}_$(date +%m%d_%H%M)}
 mkdir -p "$OUT_DIR"
@@ -182,7 +191,12 @@ send_requests() {
     --custom-output-len $OUTPUT_LEN --ignore-eos \
     --num-prompts "$3" --request-rate inf --max-concurrency $((CONC * DP)) \
     --save-result --result-dir "$OUT_DIR" --result-filename "$1_$2.json" \
-    > "$OUT_DIR/client_$1_$2.log" 2>&1
+    > "$OUT_DIR/client_$1_$2.log" 2>&1 || return
+  # bench exits 0 even when requests fail; fewer requests also means fewer steps.
+  local failed
+  failed=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("failed", 0))' \
+           "$OUT_DIR/$1_$2.json" 2>/dev/null || echo "?")
+  [[ "$failed" == 0 ]] || warn "$1 $2: $failed of $3 requests failed, see client_$1_$2.log"
 }
 
 PROBLEMS=0
