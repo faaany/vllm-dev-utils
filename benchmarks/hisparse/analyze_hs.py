@@ -56,8 +56,8 @@ def load(d: str) -> dict[tuple[str, int], list[dict]]:
             continue
         mode, c = m.group(1), int(m.group(2))
         r = json.load(open(f))
-        run = f[: -len(".json")].replace("bench_", "hs_metrics_", 1)
-        run = os.path.join(d, os.path.basename(run))
+        name = os.path.basename(f)[: -len(".json")]
+        run = os.path.join(d, name.replace("bench_", "hs_metrics_", 1))
         before, after = counters(run + "_before.txt"), counters(run + "_after.txt")
         delta = {k: after.get(k, 0.0) - before.get(k, 0.0) for k in after}
         hits = delta.get("vllm:hisparse_cache_hits", 0.0)

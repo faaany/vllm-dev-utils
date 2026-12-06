@@ -39,13 +39,28 @@
 #                                 `numactl -H` -- node ids differ per machine)
 #   SKIP_EXISTING=1               resume: skip runs whose result json exists
 #
-# Results: hs_bench_results_<exec_mode>/<platform>[_<TAG>]/<model>[_L<layers>]/
+#   WORKLOAD=random|multiturn     random: single-turn `vllm bench serve` (#60103).
+#                                 multiturn: benchmarks/multi_turn (#60358): each
+#                                 conversation keeps a long context and adds a
+#                                 short turn; past capacity HiSparse-off evicts
+#                                 and re-prefills whole contexts. 2*C
+#                                 conversations (at least 8), C clients. Knobs:
+#     MT_PREFIX_TOKENS=24000      first-turn context per conversation
+#     MT_USER_TURNS=8             user turns per conversation
+#     MT_TURN_TOKENS="1500 2500"  user message length, uniform min max
+#     MT_OUTPUT_TOKENS="200 240"  assistant reply length, uniform min max
+#     MT_TEXT=data/gsm8k_text.txt  source text (made by make_mt_text.py if missing)
+#     MT_SCRIPT=<vllm>/benchmarks/multi_turn/benchmark_serving_multi_turn.py
+#
+# Results: hs_bench_results_<exec_mode>/<platform>[_multiturn][_<TAG>]/<model>[_L<layers>]/
 #   bench_<mode>_c<C>_r<k>.json   vllm bench serve result
+#   mt_<mode>_c<C>_r<k>.json      multiturn: per-request stats (+ .log, _conf.json)
 #   hs_metrics_<mode>_c<C>_r<k>_{before,after}.txt  vllm:hisparse_* scrapes
 #   server_<mode>.log, run_meta_<mode>.json
 
 set -uo pipefail
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 read -r -a modes <<< "${MODES:-off on}"
 for m in "${modes[@]}"; do
   [[ "$m" == "on" || "$m" == "off" ]] || { echo "mode must be on|off, got '$m'"; exit 1; }
@@ -66,7 +81,25 @@ CARDS=${CARDS:-4}
 TP=${TP:-1}
 MAX_NUM_SEQS=${MAX_NUM_SEQS:-32}
 MAX_NUM_BATCHED_TOKENS=${MAX_NUM_BATCHED_TOKENS:-8192}
-MAX_MODEL_LEN=${MAX_MODEL_LEN:-$((INPUT_LEN + OUTPUT_LEN + 128))}
+WORKLOAD=${WORKLOAD:-random}
+MT_PREFIX_TOKENS=${MT_PREFIX_TOKENS:-24000}
+MT_USER_TURNS=${MT_USER_TURNS:-8}
+read -r mt_turn_min mt_turn_max <<< "${MT_TURN_TOKENS:-1500 2500}"
+read -r mt_out_min mt_out_max <<< "${MT_OUTPUT_TOKENS:-200 240}"
+MT_TEXT=${MT_TEXT:-$SCRIPT_DIR/data/gsm8k_text.txt}
+case "$WORKLOAD" in
+  random) MAX_MODEL_LEN=${MAX_MODEL_LEN:-$((INPUT_LEN + OUTPUT_LEN + 128))}; wl_suffix="" ;;
+  multiturn)
+    # Longest request: the whole conversation before its last reply.
+    MAX_MODEL_LEN=${MAX_MODEL_LEN:-$((MT_PREFIX_TOKENS + MT_USER_TURNS * (mt_turn_max + mt_out_max) + 1024))}
+    # The warm-up prefills one first turn.
+    INPUT_LEN=$MT_PREFIX_TOKENS
+    MT_SCRIPT=${MT_SCRIPT:-$(python3 -c 'import os, vllm; print(os.path.dirname(os.path.dirname(vllm.__file__)))')/benchmarks/multi_turn/benchmark_serving_multi_turn.py}
+    [[ -f "$MT_SCRIPT" ]] || { echo "missing $MT_SCRIPT"; exit 1; }
+    [[ -f "$MT_TEXT" ]] || python3 "$SCRIPT_DIR/make_mt_text.py" "$MT_TEXT" || exit 1
+    wl_suffix=_multiturn ;;
+  *) echo "WORKLOAD must be random|multiturn, got '$WORKLOAD'"; exit 1 ;;
+esac
 SKIP_EXISTING=${SKIP_EXISTING:-1}
 EXEC_MODE=${EXEC_MODE:-graph}
 case "$EXEC_MODE" in
@@ -94,8 +127,7 @@ case "$PLATFORM" in
   *)    echo "PLATFORM must be cuda|xpu"; exit 1 ;;
 esac
 
-SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-OUTROOT=${OUTDIR:-"$SCRIPT_DIR/hs_bench_results_$EXEC_MODE/$PLATFORM${TAG:+_$TAG}"}
+OUTROOT=${OUTDIR:-"$SCRIPT_DIR/hs_bench_results_$EXEC_MODE/$PLATFORM$wl_suffix${TAG:+_$TAG}"}
 model_dir="$(basename "$MODEL")${LAYERS:+_L$LAYERS}"
 outdir="$OUTROOT/${model_dir//\//_}"
 mkdir -p "$outdir"
@@ -135,6 +167,32 @@ run_bench() {
     --seed "$seed" --ignore-eos "$@"
 }
 
+# run_mt <seed> <concurrency> <run>: one multi-turn benchmark run.
+run_mt() {
+  local seed=$1 c=$2 run=$3 n=$(( 2 * $2 > 8 ? 2 * $2 : 8 ))
+  local conf="$outdir/mt_${run}_conf.json"
+  cat > "$conf" <<JSON
+{
+  "filetype": "generate_conversations",
+  "num_conversations": $n,
+  "text_files": ["$MT_TEXT"],
+  "print_stats": false,
+  "prompt_input": {
+    "num_turns": {"distribution": "constant", "value": $((2 * MT_USER_TURNS))},
+    "common_prefix_num_tokens": {"distribution": "constant", "value": 0},
+    "prefix_num_tokens": {"distribution": "constant", "value": $MT_PREFIX_TOKENS},
+    "num_tokens": {"distribution": "uniform", "min": $mt_turn_min, "max": $mt_turn_max}
+  },
+  "prompt_output": {
+    "num_tokens": {"distribution": "uniform", "min": $mt_out_min, "max": $mt_out_max}
+  }
+}
+JSON
+  "${client_numa[@]}" python3 "$MT_SCRIPT" --model "$MODEL" --url "http://0.0.0.0:$PORT" \
+    --input-file "$conf" --seed "$seed" --num-clients "$c" --max-active-conversations "$c" \
+    --request-timeout-sec 7200 --stats-json-output "$outdir/mt_$run.json"
+}
+
 start_server() {
   local mode=$1 log="$outdir/server_$mode.log"
   local hs_args=()
@@ -143,14 +201,16 @@ start_server() {
     [[ -n "$DEVICE_BUFFER_SIZE" ]] && hs_args+=(--attention-config "{\"hisparse_config\":{\"device_buffer_size\":$DEVICE_BUFFER_SIZE}}")
   fi
   echo "== launching $MODEL${LAYERS:+ (first $LAYERS layers)} on $PLATFORM ($EXEC_MODE, HiSparse $mode, GPU KV $KV_CACHE_GIB GiB) cards $CARDS =="
-  # Prefix caching off: random prompts share nothing, and it keeps HiSparse's
-  # host prefix reuse out of the measurement.
+  # Prefix caching stays on (vLLM default, as upstream benchmarks it): random
+  # prompts share nothing, but a preempted request restores its own prefix
+  # from the HiSparse host pool instead of recomputing it. With it off, every
+  # preemption re-prefills the whole prompt.
   local server_args=(vllm serve "$MODEL"
       $exec_flag --host 0.0.0.0 --port "$PORT" --trust-remote-code
       --tensor-parallel-size "$TP" "${hf_overrides[@]}"
       --max-model-len "$MAX_MODEL_LEN" --max-num-seqs "$MAX_NUM_SEQS"
       --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS"
-      --kv-cache-memory-bytes "$kv_bytes" --no-enable-prefix-caching
+      --kv-cache-memory-bytes "$kv_bytes"
       "${hs_args[@]}" $EXTRA_SERVER_ARGS)
   SERVER_CMD="${platform_env[*]} $DEVICE_ENV_VAR=$CARDS ${server_numa[*]} ${server_args[*]}"
   setsid env "${platform_env[@]}" "$DEVICE_ENV_VAR=$CARDS" "${server_numa[@]}" "${server_args[@]}" > "$log" 2>&1 &
@@ -172,7 +232,8 @@ start_server() {
 }
 
 scrape_hs() {
-  curl -s 0.0.0.0:$PORT/metrics | grep -E "^vllm:hisparse_" > "$1"
+  curl -s 0.0.0.0:$PORT/metrics \
+    | grep -E "^vllm:(hisparse_|prefix_cache_|num_preemptions|prompt_tokens|generation_tokens)" > "$1"
 }
 
 write_meta() {
@@ -185,7 +246,8 @@ write_meta() {
     --field tag="$TAG" --field extra_server_args="$EXTRA_SERVER_ARGS" \
     --field cards="$CARDS" --field tp="$TP" --field kv_cache_gib="$KV_CACHE_GIB" \
     --field host_pool_gib="$HOST_POOL_GIB" --field device_buffer_size="${DEVICE_BUFFER_SIZE:-default}" \
-    --field input_len="$INPUT_LEN" --field output_len="$OUTPUT_LEN" \
+    --field input_len="$INPUT_LEN" --field output_len="$OUTPUT_LEN" --field workload="$WORKLOAD" \
+    --field mt="prefix=$MT_PREFIX_TOKENS turns=$MT_USER_TURNS turn_tokens=$mt_turn_min-$mt_turn_max out=$mt_out_min-$mt_out_max" \
     --field concurrencies="${concurrencies[*]}" --field prompts_per_c="$PROMPTS_PER_C" \
     --field repeats="$REPEATS" --field max_model_len="$MAX_MODEL_LEN" \
     --field max_num_seqs="$MAX_NUM_SEQS" --field max_num_batched_tokens="$MAX_NUM_BATCHED_TOKENS" \
@@ -194,6 +256,7 @@ write_meta() {
     || echo "WARN: run_meta.py failed [$mode]"
 }
 
+[[ "$WORKLOAD" == multiturn ]] && res_prefix=mt_ || res_prefix=bench_
 SERVER_CMD=""
 summary=()
 failures=0
@@ -201,7 +264,7 @@ for mode in "${modes[@]}"; do
   todo=0
   for c in "${concurrencies[@]}"; do
     for rep in $(seq 1 "$REPEATS"); do
-      [[ -s "$outdir/bench_${mode}_c${c}_r$rep.json" ]] || todo=$((todo + 1))
+      [[ -s "$outdir/$res_prefix${mode}_c${c}_r$rep.json" ]] || todo=$((todo + 1))
     done
   done
   if [[ "$SKIP_EXISTING" == "1" && $todo -eq 0 ]]; then
@@ -225,20 +288,29 @@ for mode in "${modes[@]}"; do
     for rep in $(seq 1 "$REPEATS"); do
       seed=$((seed + 1))
       run="${mode}_c${c}_r$rep"
-      if [[ "$SKIP_EXISTING" == "1" && -s "$outdir/bench_$run.json" ]]; then
+      if [[ "$SKIP_EXISTING" == "1" && -s "$outdir/$res_prefix$run.json" ]]; then
         summary+=("SKIP $run")
         continue
       fi
       kill -0 "$SERVER_PID" 2>/dev/null || { summary+=("FAIL $run: server died"); failures=$((failures + 1)); mode_status=FAIL; break 2; }
-      echo "== $run ($n prompts) =="
       scrape_hs "$outdir/hs_metrics_${run}_before.txt"
-      run_bench "$seed" "$c" "$n" "$INPUT_LEN" "$OUTPUT_LEN" \
-        --label "${PLATFORM}_hs_${mode}" \
-        --save-result --result-dir "$outdir" --result-filename "bench_$run.json" \
-        > "$outdir/bench_$run.log" 2>&1
-      rc=$?
-      scrape_hs "$outdir/hs_metrics_${run}_after.txt"
-      note=$(awk -F: '/^Output token throughput/ {gsub(/ /, "", $2); o=$2} /^Median TTFT/ {gsub(/ /, "", $2); t=$2} /^Mean TPOT/ {gsub(/ /, "", $2); p=$2} END {printf "out %s tok/s  ttft_p50 %s ms  tpot %s ms", o, t, p}' "$outdir/bench_$run.log")
+      if [[ "$WORKLOAD" == multiturn ]]; then
+        echo "== $run (multi-turn, $c clients) =="
+        run_mt "$seed" "$c" "$run" > "$outdir/mt_$run.log" 2>&1
+        rc=$?
+        [[ -s "$outdir/mt_$run.json" ]] || rc=1
+        scrape_hs "$outdir/hs_metrics_${run}_after.txt"
+        note=$(grep -aE "runtime_sec =|requests_per_sec =" "$outdir/mt_$run.log" | tr -s ' ' | paste -sd' ')
+      else
+        echo "== $run ($n prompts) =="
+        run_bench "$seed" "$c" "$n" "$INPUT_LEN" "$OUTPUT_LEN" \
+          --label "${PLATFORM}_hs_${mode}" \
+          --save-result --result-dir "$outdir" --result-filename "bench_$run.json" \
+          > "$outdir/bench_$run.log" 2>&1
+        rc=$?
+        scrape_hs "$outdir/hs_metrics_${run}_after.txt"
+        note=$(awk -F: '/^Output token throughput/ {gsub(/ /, "", $2); o=$2} /^Median TTFT/ {gsub(/ /, "", $2); t=$2} /^Mean TPOT/ {gsub(/ /, "", $2); p=$2} END {printf "out %s tok/s  ttft_p50 %s ms  tpot %s ms", o, t, p}' "$outdir/bench_$run.log")
+      fi
       if (( rc != 0 )); then st=FAIL; failures=$((failures + 1)); mode_status=FAIL; else st=OK; fi
       summary+=("$(printf '%-5s' "$st") $run  $note")
       echo "   $st  $note"
@@ -252,5 +324,9 @@ echo
 echo "==== sweep summary ($outdir) ===="
 printf '%s\n' "${summary[@]}"
 echo
-python3 "$SCRIPT_DIR/analyze_hs.py" "$outdir" || echo "WARN: analyze_hs.py failed"
+if [[ "$WORKLOAD" == multiturn ]]; then
+  python3 "$SCRIPT_DIR/analyze_mt.py" "$outdir" || echo "WARN: analyze_mt.py failed"
+else
+  python3 "$SCRIPT_DIR/analyze_hs.py" "$outdir" || echo "WARN: analyze_hs.py failed"
+fi
 exit $((failures > 0))
